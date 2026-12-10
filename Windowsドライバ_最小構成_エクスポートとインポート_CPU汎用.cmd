@@ -16,6 +16,9 @@ if (-not (Test-Path -LiteralPath $script:workDir -PathType Container)) {
     throw 'スクリプトの配置フォルダを取得できませんでした。'
 }
 $script:pnpUtilPath = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+$script:CabMaxDownloadSeconds  = 600
+$script:CabMinSpeedBytesPerSec = 131072
+$script:CabSpeedGraceSeconds   = 45
 
 function Format-ByteSize {
     param([long]$Bytes)
@@ -496,8 +499,46 @@ function Get-UnhealthyOrUnboundDevices {
                 })
             }
         }
+
+        # 4. 物理GPUへのMicrosoft基本ディスプレイアダプター（display.inf / basicdisplay.inf）適用状態
+        $isPhysDisplay = ($devClass -ieq 'Display' -or ($allIds -match '(?i)^PCI\\CC_03(00|02|80)')) -and
+            ($id -match '^(?i)(PCI|ACPI)\\') -and
+            ($id -notmatch '^(?i)PCI\\VEN_(1414|15AD|80EE|1234|1AF4|1B36)&')
+        if ($isPhysDisplay -and ($primaryInf -match '^(?i)(basicdisplay|display)\.inf$')) {
+            [void]$results.Add([PSCustomObject]@{
+                InstanceId = $id
+                Name       = $devName
+                Class      = $devClass
+                Severity   = 'Warning'
+                Category   = 'DisplayInboxDriver'
+                Detail     = "物理GPUにOEM製ディスプレイドライバが未適用です（現在: $primaryInf）。"
+            })
+        }
     }
     return @($results)
+}
+
+function Test-InfMatchesDeviceIds {
+    param(
+        [Parameter(Mandatory = $true)][string]$InfPath,
+        [string[]]$DeviceIds = @()
+    )
+    if (-not (Test-Path -LiteralPath $InfPath -PathType Leaf) -or @($DeviceIds).Count -eq 0) { return $false }
+    $idSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($devId in $DeviceIds) {
+        if (-not [string]::IsNullOrWhiteSpace($devId)) { [void]$idSet.Add($devId.Trim()) }
+    }
+    if ($idSet.Count -eq 0) { return $false }
+
+    foreach ($line in (Read-InfTextLines -FilePath $InfPath)) {
+        $clean = ($line -replace ';.*$', '').Trim()
+        if ($clean -notmatch '=\s*[^,]+,\s*(.+)$') { continue }
+        foreach ($tok in ($Matches[1] -split ',')) {
+            $cand = $tok.Trim().Trim('"')
+            if ($cand -and $idSet.Contains($cand)) { return $true }
+        }
+    }
+    return $false
 }
 
 function Get-CoreCategoryStatus {
@@ -533,10 +574,13 @@ function Get-CoreCategoryStatus {
             $inf = if ($InfByDev.ContainsKey($id)) { [string]$InfByDev[$id] } else { '' }
             if (Test-ExpectedDriverlessRawDevice -Device $dev -PrimaryInf $inf -HwIdsByDev $HwIdsByDev -CompatIdsByDev $CompatIdsByDev -DevNodeStatusByDev $DevNodeStatusByDev) { continue }
 
+            $idPairCat = Get-DeviceHardwareAndCompatibleIds -Device $dev -HwIdsByDev $HwIdsByDev -CompatIdsByDev $CompatIdsByDev
+            $allIdsCat = @(@($idPairCat.HardwareIds) + @($idPairCat.CompatibleIds))
             $match = $false
             switch ($cat.Key) {
                 'Audio' {
                     if (($devClass -in @('MEDIA', 'AudioProcessingObject') -or
+                        ($allIdsCat -match '(?i)PCI\\CC_0401|&CC_0401|&CC_0403') -or
                         $id -match '(?i)VEN_8086&DEV_54C8|VEN_1022&DEV_15E2|PCI\\CC_0401|INTELAUDIO\\|AMDACP\\|HDAUDIO\\' -or
                         $devName -match '(?i)オーディオ|Audio|High Definition|Smart Sound') -and
                         $devClass -ne 'Net') {
@@ -544,18 +588,18 @@ function Get-CoreCategoryStatus {
                     }
                 }
                 'Video' {
-                    if (($devClass -eq 'Display' -or $id -match '(?i)VEN_8086&DEV_46D4' -or $devName -match '(?i)Graphics|グラフィックス|Radeon|GeForce|Display') -and
+                    if (($devClass -eq 'Display' -or ($allIdsCat -match '(?i)^PCI\\CC_03(00|02|80)') -or $id -match '(?i)VEN_8086&DEV_46D4' -or $devName -match '(?i)Graphics|グラフィックス|Radeon|GeForce|Display') -and
                         $devClass -ne 'Processor') {
                         $match = $true
                     }
                 }
                 'WiredLan' {
-                    if ($devClass -eq 'Net' -and ($id -match '(?i)VEN_10EC&DEV_8168|PCI\\' -and $devName -match '(?i)GbE|Gigabit|Ethernet|Family Controller|PCIe')) {
+                    if ($devClass -eq 'Net' -and (($allIdsCat -match '(?i)^PCI\\CC_0200') -or $id -match '(?i)VEN_10EC&DEV_8168' -or ($id -match '^(?i)PCI\\' -and $devName -match '(?i)GbE|Gigabit|Ethernet|Family Controller|PCIe'))) {
                         $match = $true
                     }
                 }
                 'Wireless' {
-                    if ($devClass -eq 'Net' -and ($id -match '(?i)VEN_8086&DEV_3165' -or $devName -match '(?i)Wireless|Wi-Fi|802\.11|Dual Band')) {
+                    if ($devClass -eq 'Net' -and (($allIdsCat -match '(?i)^PCI\\CC_0280') -or $id -match '(?i)VEN_8086&DEV_3165' -or $devName -match '(?i)Wireless|Wi-Fi|802\.11|Dual Band')) {
                         $match = $true
                     }
                 }
@@ -825,7 +869,7 @@ public class PnPForcedDriverBinder {
             if (!SetupDiSetDeviceInstallParamsW(hSet, ref d, ref p)) { lastErr = Marshal.GetLastWin32Error(); return false; }
             if (!SetupDiBuildDriverInfoList(hSet, ref d, 1)) { lastErr = Marshal.GetLastWin32Error(); return false; }
             SP_DRVINFO_DATA_W chosen = new SP_DRVINFO_DATA_W(); bool hasFirst = false;
-            for (uint idx = 0; idx < 256; idx++) {
+            for (uint idx = 0; idx < 8192; idx++) {
                 SP_DRVINFO_DATA_W cur = new SP_DRVINFO_DATA_W(); cur.cbSize = (uint)Marshal.SizeOf(typeof(SP_DRVINFO_DATA_W));
                 if (!SetupDiEnumDriverInfoW(hSet, ref d, 1, idx, ref cur)) { if (idx == 0) { lastErr = Marshal.GetLastWin32Error(); } break; }
                 if (!hasFirst) { chosen = cur; hasFirst = true; if (string.IsNullOrWhiteSpace(preferredDesc)) { break; } }
@@ -1294,17 +1338,63 @@ function Invoke-DriverExport {
         }
     }
 
-    # Extension / SoftwareComponent / AudioProcessingObject / BootCritical を安全側で残す
-    # （プリンタ等は除外）
+    # 全保存モード、または最小構成モードで現PCの搭載ハードウェアIDに適合する
+    # BootCritical / Extension / SoftwareComponent / AudioProcessingObject を安全側保持
+    # （他機種向け・未使用旧版の混入を防ぐため、搭載ID一致かつ同一LeafInfは使用中優先・最新1件へ絞込）
+    $presentIdSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($MinimalMode) {
+        foreach ($pDev in $allDevices) {
+            if (-not $pDev.InstanceId -or (Test-ExcludedVirtualNetworkDevice -Device $pDev)) { continue }
+            $pPair = Get-DeviceHardwareAndCompatibleIds -Device $pDev -HwIdsByDev $hwIdsByDev -CompatIdsByDev $compatIdsByDev
+            foreach ($pidVal in @(@($pPair.HardwareIds) + @($pPair.CompatibleIds))) {
+                if (-not [string]::IsNullOrWhiteSpace($pidVal)) { [void]$presentIdSet.Add($pidVal.Trim()) }
+            }
+        }
+    }
+    $presentIdsArr = @($presentIdSet)
+    $minimalKeepByLeaf = @{}
+
     foreach ($info in $driverMap.Values) {
         if ($alwaysExcludedClasses.Contains($info.ClassName)) { continue }
-        if (-not $MinimalMode -or $info.BootCritical -or
-            ($info.ClassName -in @('Extension', 'SoftwareComponent', 'AudioProcessingObject'))) {
+        if (-not $MinimalMode) {
             [void]$selectedOemInfs.Add($info.OemInf)
             if (-not $deviceUsageMap.ContainsKey($info.OemInf)) {
                 $deviceUsageMap[$info.OemInf] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
             }
-            [void]$deviceUsageMap[$info.OemInf].Add('全保存、または関連パッケージを安全側で保持')
+            [void]$deviceUsageMap[$info.OemInf].Add('全保存モード対象')
+        } elseif ($info.BootCritical -or ($info.ClassName -in @('Extension', 'SoftwareComponent', 'AudioProcessingObject'))) {
+            if ($selectedOemInfs.Contains($info.OemInf)) { continue }
+            if (Test-InfMatchesDeviceIds -InfPath $info.OriginalInf -DeviceIds $presentIdsArr) {
+                $leafKey = if ($info.LeafInf) { $info.LeafInf } else { $info.OemInf }
+                if (-not $minimalKeepByLeaf.ContainsKey($leafKey)) {
+                    $minimalKeepByLeaf[$leafKey] = New-Object System.Collections.ArrayList
+                }
+                [void]$minimalKeepByLeaf[$leafKey].Add($info)
+            }
+        }
+    }
+
+    if ($MinimalMode) {
+        foreach ($leafKey in $minimalKeepByLeaf.Keys) {
+            # 同一LeafInfが既に実接続デバイスで使用中なら旧版・別版は追加しない
+            $alreadyActiveLeaf = $false
+            if ($leafInfMap.ContainsKey($leafKey)) {
+                foreach ($existInfo in $leafInfMap[$leafKey]) {
+                    if ($selectedOemInfs.Contains($existInfo.OemInf)) { $alreadyActiveLeaf = $true; break }
+                }
+            }
+            if ($alreadyActiveLeaf) { continue }
+
+            $chosenKeep = @($minimalKeepByLeaf[$leafKey]) | Sort-Object `
+                @{ Expression = { ConvertTo-ComparableDriverVersion -VersionString $_.Version }; Descending = $true }, `
+                @{ Expression = { $_.Date }; Descending = $true } |
+                Select-Object -First 1
+            if ($chosenKeep -and $selectedOemInfs.Add($chosenKeep.OemInf)) {
+                if (-not $deviceUsageMap.ContainsKey($chosenKeep.OemInf)) {
+                    $deviceUsageMap[$chosenKeep.OemInf] = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                [void]$deviceUsageMap[$chosenKeep.OemInf].Add('搭載ハードウェアID一致の関連/BootCriticalパッケージを安全側保持')
+            }
         }
     }
 
@@ -1381,9 +1471,18 @@ function Invoke-DriverExport {
                 foreach ($ref in $refs) {
                     $refLeaf = [System.IO.Path]::GetFileName($ref.Trim().Trim('"')).ToLowerInvariant()
                     if ($refLeaf -and $leafInfMap.ContainsKey($refLeaf)) {
-                        foreach ($bestMatch in $leafInfMap[$refLeaf]) {
+                        $depCandidates = @($leafInfMap[$refLeaf] | Where-Object { -not $onlineExcludedOemInfs.Contains($_.OemInf) })
+                        if ($depCandidates.Count -eq 0) { continue }
+                        $bestMatch = $depCandidates | Where-Object { $selectedOemInfs.Contains($_.OemInf) } | Select-Object -First 1
+                        if (-not $bestMatch) {
+                            $bestMatch = $depCandidates | Sort-Object `
+                                @{ Expression = { $_.ProviderName -ieq $curInfo.ProviderName }; Descending = $true }, `
+                                @{ Expression = { ConvertTo-ComparableDriverVersion -VersionString $_.Version }; Descending = $true }, `
+                                @{ Expression = { $_.Date }; Descending = $true } |
+                                Select-Object -First 1
+                        }
+                        if ($bestMatch) {
                             $depOem = $bestMatch.OemInf
-                            if ($onlineExcludedOemInfs.Contains($depOem)) { continue }
                             if ($selectedOemInfs.Add($depOem)) {
                                 $bfsQueue.Enqueue($depOem)
                                 if (-not $deviceUsageMap.ContainsKey($depOem)) {
@@ -1531,6 +1630,7 @@ function Invoke-DriverExport {
     }
 
     $deviceBindings = New-Object System.Collections.Generic.List[object]
+    $infIdMismatchWarnings = New-Object System.Collections.Generic.List[string]
     foreach ($dev in $allDevices) {
         $id = [string]$dev.InstanceId
         if (-not $id -or (Test-ExcludedVirtualNetworkDevice -Device $dev)) { continue }
@@ -1538,11 +1638,20 @@ function Invoke-DriverExport {
         if ($prob -ne 0 -or -not $infByDev.ContainsKey($id)) { continue }
         $primaryOem = $infByDev[$id].Trim().ToLowerInvariant()
         if ($primaryOem -notmatch '^oem\d+\.inf$' -or -not $selectedOemInfs.Contains($primaryOem) -or -not $driverMap.ContainsKey($primaryOem)) { continue }
-        $hwIds = @((Get-DeviceHardwareAndCompatibleIds -Device $dev -HwIdsByDev $hwIdsByDev).HardwareIds)
+        $idPairB = Get-DeviceHardwareAndCompatibleIds -Device $dev -HwIdsByDev $hwIdsByDev -CompatIdsByDev $compatIdsByDev
+        $hwIds = @($idPairB.HardwareIds)
         if ($hwIds.Count -eq 0) { continue }
         $dInfo = $driverMap[$primaryOem]
         $drvDesc = if ($drvDescByDev.ContainsKey($id)) { $drvDescByDev[$id] } else { '' }
         $infRel = if ($exportedInfRelByOem.ContainsKey($primaryOem)) { $exportedInfRelByOem[$primaryOem] } else { '' }
+
+        $allCheckIds = @(@($idPairB.HardwareIds) + @($idPairB.CompatibleIds))
+        $infMatchesDev = Test-InfMatchesDeviceIds -InfPath $dInfo.OriginalInf -DeviceIds $allCheckIds
+        if (-not $infMatchesDev -and $dInfo.ClassName -in @('Display', 'MEDIA', 'Net', 'Bluetooth')) {
+            $dLabel = if ($dev.FriendlyName) { [string]$dev.FriendlyName } elseif ($drvDesc) { $drvDesc } else { $id }
+            $infIdMismatchWarnings.Add(("[$($dInfo.ClassName)] $dLabel ($($dInfo.LeafInf)) -> INF内に本機のHardwareID/CompatibleID定義がありません（復元時は強制バインドが必要）"))
+        }
+
         $deviceBindings.Add([PSCustomObject]@{
             HardwareIds     = $hwIds
             LeafInf         = $dInfo.LeafInf
@@ -1551,6 +1660,18 @@ function Invoke-DriverExport {
             DriverDesc      = $drvDesc
             InfRelativePath = $infRel
         })
+    }
+
+    if ($infIdMismatchWarnings.Count -gt 0) {
+        Write-Host "`n【注意】INF内に本機ハードウェアID定義がないドライバが $($infIdMismatchWarnings.Count) 件検出されました:" -ForegroundColor Yellow
+        foreach ($mw in $infIdMismatchWarnings) {
+            Write-Host "  - $mw" -ForegroundColor Yellow
+        }
+        $warnReportBlock = New-Object System.Collections.Generic.List[string]
+        $warnReportBlock.Add("")
+        $warnReportBlock.Add("--- INFハードウェアID不一致警告 ($($infIdMismatchWarnings.Count) 件) ---")
+        foreach ($mw in $infIdMismatchWarnings) { $warnReportBlock.Add("  [警告] $mw") }
+        [System.IO.File]::AppendAllLines($reportPath, $warnReportBlock, (New-Object System.Text.UTF8Encoding($true)))
     }
 
     Write-BackupManifest -Root $targetDir -Status 'Complete' -Mode $modeLabel -Files $verifiedFiles.ToArray() -DeviceBindings $deviceBindings.ToArray() -OnlineDrivers $onlineDriversToRecord.ToArray()
@@ -1955,6 +2076,15 @@ function Invoke-DriverImport {
         if ($onlineReboot) {
             Write-Host '[通知] オンライン適用されたドライバで再起動が推奨されています。' -ForegroundColor Yellow
         }
+        if ($info.HasInf) {
+            Write-Host "`nオンラインドライバ適用後の再スキャン・子デバイスバインドを確認しています..." -ForegroundColor Cyan
+            $null = Invoke-PnpUtil -Arguments @('/scan-devices') -LogPath $logPath
+            Start-Sleep -Seconds 2
+            $fallbackReboot2 = Invoke-UnboundDeviceFallbackBinding -BackupRoot $selectedFolder -LogPath $logPath -BackupInfFiles $installInfs
+            if ($fallbackReboot2) {
+                Write-Host '[通知] 子デバイスへのフォールバック適用で再起動が推奨されています。' -ForegroundColor Yellow
+            }
+        }
     }
 
     # 復元後の実デバイスバインド照合
@@ -2066,7 +2196,15 @@ function Invoke-UnboundDeviceFallbackBinding {
         $devClass = [string]$dev.Class
         $inf = if ($curInfByDev.ContainsKey($id)) { $curInfByDev[$id] } else { '' }
         if (Test-ExpectedDriverlessRawDevice -Device $dev -PrimaryInf $inf -HwIdsByDev $curHwByDev -CompatIdsByDev $curCompatByDev -DevNodeStatusByDev $curStatusByDev) { continue }
-        if ($prob -eq 28 -or (([string]::IsNullOrWhiteSpace($devClass) -or $devClass -ieq 'Unknown') -and [string]::IsNullOrWhiteSpace($inf))) {
+
+        # display.inf 等の標準インボックスドライバのまま残った物理GPUもローカルフォールバック照合対象に追加
+        $devCompatIds = if ($curCompatByDev.ContainsKey($id)) { @($curCompatByDev[$id]) } else { @() }
+        $isPhysDisp = ($devClass -ieq 'Display' -or ($devCompatIds -match '(?i)^PCI\\CC_03(00|02|80)')) -and
+            ($id -match '^(?i)(PCI|ACPI)\\') -and
+            ($id -notmatch '^(?i)PCI\\VEN_(1414|15AD|80EE|1234|1AF4|1B36)&')
+        $isNonOemDisp = ($isPhysDisp -and ($inf -notmatch '(?i)^oem\d+\.inf$' -or $prob -notin @(0, 14)))
+
+        if ($prob -eq 28 -or $isNonOemDisp -or (([string]::IsNullOrWhiteSpace($devClass) -or $devClass -ieq 'Unknown') -and [string]::IsNullOrWhiteSpace($inf))) {
             $dev
         }
     })
@@ -2665,9 +2803,10 @@ function Get-MsCatalogDownloadFiles {
         if ([string]::IsNullOrWhiteSpace($rawUrl)) { continue }
         $uriObj = $null
         if (-not [uri]::TryCreate($rawUrl, [System.UriKind]::Absolute, [ref]$uriObj)) { continue }
-        if ($uriObj.Scheme -notin @('https', 'http')) { continue }
-        if ($uriObj.Host -notmatch '(?i)\.(windowsupdate|microsoft)\.com$') { continue }
-        if ($uriObj.AbsolutePath -notmatch '(?i)\.cab$') { continue }
+        if ($uriObj.Scheme -eq 'http' -and $uriObj.Host -match '^(?i)(?:[a-z0-9-]+\.)+(?:windowsupdate|microsoft)\.com$') {
+            [void][uri]::TryCreate(('https://' + $uriObj.Host + $uriObj.PathAndQuery), [System.UriKind]::Absolute, [ref]$uriObj)
+        }
+        if (-not (Test-TrustedCabDownloadUri -UriObj $uriObj)) { continue }
 
         $archSpec = ([string]$entry['architectures']).Trim()
         if (-not [string]::IsNullOrWhiteSpace($archSpec)) {
@@ -2698,9 +2837,7 @@ function Get-MsCatalogDownloadFiles {
         }
         if ([string]::IsNullOrWhiteSpace($sha256Hex) -and [string]::IsNullOrWhiteSpace($sha1Hex)) { continue }
 
-        $finalUrl = if ($uriObj.Scheme -eq 'http' -and $uriObj.Host -match '(?i)\.download\.windowsupdate\.com$') {
-            'https://' + $uriObj.Host + $uriObj.PathAndQuery
-        } else { $rawUrl }
+        $finalUrl = $uriObj.AbsoluteUri
 
         if ($seenUrls.Add($finalUrl)) {
             $leafName = [System.IO.Path]::GetFileName($uriObj.LocalPath)
@@ -2715,6 +2852,15 @@ function Get-MsCatalogDownloadFiles {
     return $outList.ToArray()
 }
 
+function Test-TrustedCabDownloadUri {
+    param([Uri]$UriObj)
+    if ($null -eq $UriObj -or -not $UriObj.IsAbsoluteUri) { return $false }
+    if ($UriObj.Scheme -ine 'https') { return $false }
+    if ($UriObj.Host -notmatch '^(?i)(?:[a-z0-9-]+\.)+(?:windowsupdate|microsoft)\.com$') { return $false }
+    if ($UriObj.AbsolutePath -notmatch '(?i)\.cab$') { return $false }
+    return $true
+}
+
 function Receive-FileWithProgress {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -2726,14 +2872,19 @@ function Receive-FileWithProgress {
     if ([string]::IsNullOrWhiteSpace($ExpectedSha256Hex) -and [string]::IsNullOrWhiteSpace($ExpectedSha1Hex)) {
         throw '検証用ハッシュ（SHA-256 または SHA-1）がないファイルは安全のためダウンロードできません。'
     }
-    Enable-ModernTls
-    $req = [System.Net.WebRequest]::Create($Url)
-    $req.Timeout = 60000
-    if ($req -is [System.Net.HttpWebRequest]) {
-        $req.ReadWriteTimeout = 120000
-        $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-        $req.AllowAutoRedirect = $true
+    $reqUri = $null
+    if (-not [uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$reqUri) -or -not (Test-TrustedCabDownloadUri -UriObj $reqUri)) {
+        throw "許可されていないダウンロード URL です: $Url"
     }
+
+    Enable-ModernTls
+    $maxAllowedBytes = [long]4294967296
+    $req = [System.Net.HttpWebRequest]::Create($reqUri)
+    $req.Timeout = 60000
+    $req.ReadWriteTimeout = 120000
+    $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+    $req.AllowAutoRedirect = $true
+    $req.MaximumAutomaticRedirections = 5
 
     $resp = $null
     $inStream = $null
@@ -2741,7 +2892,13 @@ function Receive-FileWithProgress {
     $wroteProgress = $false
     try {
         $resp = $req.GetResponse()
-        $totalLen = $resp.ContentLength
+        if (-not (Test-TrustedCabDownloadUri -UriObj $resp.ResponseUri)) {
+            throw "リダイレクト先が許可ドメインまたは HTTPS ではありません: $($resp.ResponseUri)"
+        }
+        $totalLen = [long]$resp.ContentLength
+        if ($totalLen -gt $maxAllowedBytes) {
+            throw "ファイルサイズが許容上限 (4GB) を超えています: $totalLen"
+        }
         $inStream = $resp.GetResponseStream()
         $outStream = New-Object System.IO.FileStream($DestinationPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 131072)
 
@@ -2751,15 +2908,36 @@ function Receive-FileWithProgress {
         $lastReportMs = [long]-1000
 
         while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
-            $outStream.Write($buf, 0, $n)
             $readTotal += $n
+            if ($readTotal -gt $maxAllowedBytes) {
+                throw 'ストリーム受信量が許容上限 (4GB) を超過しました。'
+            }
+            $outStream.Write($buf, 0, $n)
+
+            $elapsedSec = $sw.Elapsed.TotalSeconds
+            if ($script:CabMaxDownloadSeconds -gt 0 -and $elapsedSec -ge $script:CabMaxDownloadSeconds) {
+                $exTimeout = New-Object System.TimeoutException ("CAB ダウンロード全体タイムアウト ({0}秒超過, 受信済={1})" -f $script:CabMaxDownloadSeconds, (Format-ByteSize $readTotal))
+                $exTimeout.Data['UnattendSlowNetwork'] = $true
+                throw $exTimeout
+            }
+            if ($script:CabMinSpeedBytesPerSec -gt 0 -and $elapsedSec -ge $script:CabSpeedGraceSeconds) {
+                $avgBps = $readTotal / $elapsedSec
+                if ($avgBps -lt $script:CabMinSpeedBytesPerSec) {
+                    $etaMin = if ($totalLen -gt $readTotal -and $avgBps -gt 0) { [Math]::Round((($totalLen - $readTotal) / $avgBps) / 60.0, 1) } else { -1 }
+                    $exSlow = New-Object System.TimeoutException ("CAB ダウンロード低速のため中断 (平均 {0:F1} KB/s < 閾値 {1:F1} KB/s, 推定残り {2} 分)" -f ($avgBps / 1KB), ($script:CabMinSpeedBytesPerSec / 1KB), $etaMin)
+                    $exSlow.Data['UnattendSlowNetwork'] = $true
+                    throw $exSlow
+                }
+            }
+
             if (-not $Quiet -and ($sw.ElapsedMilliseconds - $lastReportMs) -ge 500) {
                 $lastReportMs = $sw.ElapsedMilliseconds
+                $kbps = if ($elapsedSec -gt 0) { [Math]::Round(($readTotal / 1KB) / $elapsedSec, 1) } else { 0 }
                 if ($totalLen -gt 0) {
                     $pct = [Math]::Min(100, [int](($readTotal * 100) / $totalLen))
-                    Write-Host -NoNewline ("`r    ダウンロード中: {0} / {1} ({2}%)   " -f (Format-ByteSize $readTotal), (Format-ByteSize $totalLen), $pct) -ForegroundColor Gray
+                    Write-Host -NoNewline ("`r    ダウンロード中: {0} / {1} ({2}%, {3:F1} KB/s)   " -f (Format-ByteSize $readTotal), (Format-ByteSize $totalLen), $pct, $kbps) -ForegroundColor Gray
                 } else {
-                    Write-Host -NoNewline ("`r    ダウンロード中: {0}   " -f (Format-ByteSize $readTotal)) -ForegroundColor Gray
+                    Write-Host -NoNewline ("`r    ダウンロード中: {0} ({1:F1} KB/s)   " -f (Format-ByteSize $readTotal), $kbps) -ForegroundColor Gray
                 }
                 $wroteProgress = $true
             }
@@ -2771,6 +2949,8 @@ function Receive-FileWithProgress {
         }
     } catch {
         if ($wroteProgress -and -not $Quiet) { Write-Host '' }
+        if ($outStream) { $outStream.Dispose(); $outStream = $null }
+        if (Test-Path -LiteralPath $DestinationPath) { Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue }
         throw
     } finally {
         if ($outStream) { $outStream.Dispose() }
@@ -2963,14 +3143,25 @@ function Expand-AndInstallOnlineCabFiles {
         }
 
         Write-Host '    展開されたドライバパッケージのカタログ署名（WHQL等）を検証しています...' -ForegroundColor Cyan
-        Assert-DriverCatalogSignatures -Root $extractRoot
-        Write-Host '    [OK] カタログデジタル署名が有効です。ドライバをインストールしています...' -ForegroundColor Green
+        $orderedOnlineInfs = @(Assert-DriverCatalogSignatures -Root $extractRoot -AllowPayloadInf)
+        Write-Host ("    [OK] カタログデジタル署名が有効です (対象INF: {0} 件)。ドライバをインストールしています..." -f $orderedOnlineInfs.Count) -ForegroundColor Green
 
-        $pnpCode = Invoke-PnpUtil -Arguments @('/add-driver', (Join-Path $extractRoot '*.inf'), '/subdirs', '/install') -LogPath $LogPath
-        if ($pnpCode -in @(3010, 1641)) {
-            $needReboot = $true
-        } elseif ($pnpCode -notin @(0, 259)) {
-            throw "オンライン取得ドライバの pnputil 適用に失敗しました (終了コード: $pnpCode)"
+        $retryOnlineInfs = New-Object 'System.Collections.Generic.List[object]'
+        $okAnyOnline = $false
+        foreach ($oInf in $orderedOnlineInfs) {
+            $pnpCode1 = Invoke-PnpUtil -Arguments @('/add-driver', $oInf.FullName, '/install') -LogPath $LogPath
+            if ($pnpCode1 -in @(0, 259)) { $okAnyOnline = $true }
+            elseif ($pnpCode1 -in @(3010, 1641)) { $okAnyOnline = $true; $needReboot = $true }
+            else { $retryOnlineInfs.Add($oInf) }
+        }
+        foreach ($rInf in $retryOnlineInfs) {
+            $pnpCode2 = Invoke-PnpUtil -Arguments @('/add-driver', $rInf.FullName, '/install') -LogPath $LogPath
+            if ($pnpCode2 -in @(0, 259)) { $okAnyOnline = $true }
+            elseif ($pnpCode2 -in @(3010, 1641)) { $okAnyOnline = $true; $needReboot = $true }
+            else { "[OnlineRestore:InfWarn] $($rInf.Name) (ExitCode=$pnpCode2)" | Out-File -LiteralPath $LogPath -Append -Encoding UTF8 }
+        }
+        if (-not $okAnyOnline) {
+            throw 'オンライン取得ドライバの pnputil 適用にすべて失敗しました。'
         }
 
         $null = Invoke-PnpUtil -Arguments @('/scan-devices') -LogPath $LogPath
@@ -3071,7 +3262,7 @@ function Get-PendingOnlineDriverTargets {
             continue
         }
 
-        if ($presentHit.Problem -eq 0 -and $presentHit.CurrentInf -match '(?i)^oem\d+\.inf$') {
+        if ($presentHit.Problem -in @(0, 14) -and $presentHit.CurrentInf -match '(?i)^oem\d+\.inf$') {
             $vNow = ConvertTo-ComparableDriverVersion -VersionString $presentHit.CurrentVer
             $vRec = ConvertTo-ComparableDriverVersion -VersionString $recVer
             if ($null -ne $vNow -and ($null -eq $vRec -or $vNow -ge $vRec)) {
@@ -3120,6 +3311,7 @@ function Invoke-OnlineDriverRestore {
         $verLabel = if ($item.TargetVer) { $item.TargetVer } else { '最新' }
         Write-Host ("`n  [{0}/{1}] オンライン検索中: {2} (目標版: v{3})" -f $idx, $pendingItems.Count, $item.DeviceName, $verLabel) -ForegroundColor Cyan
         $installedOk = $false
+        $skipWuaFallback = $false
 
         try {
             $catMatch = Find-BestMsCatalogDriverForDevice -SearchKeys $item.SearchKeys -TargetVersion $item.TargetVer -OsProfile $osProf
@@ -3142,12 +3334,18 @@ function Invoke-OnlineDriverRestore {
                 Write-Host '    MSカタログ上に該当候補が見つかりませんでした。Windows Update API を照会します...' -ForegroundColor Yellow
             }
         } catch {
-            Write-Host ("    [警告] MSカタログ経由の取得・適用でエラーが発生しました: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
-            "[OnlineRestore:CatalogError] $($item.DeviceName): $($_.Exception.Message)" | Out-File -LiteralPath $LogPath -Append -Encoding UTF8
-            Write-Host '    優先5 (Windows Update 標準 COM API) へフォールバックします...' -ForegroundColor Yellow
+            if ($_.Exception -and $_.Exception.Data -and $_.Exception.Data['UnattendSlowNetwork']) {
+                $skipWuaFallback = $true
+                Write-Host ("    [中断] 回線速度低下またはタイムアウトのためオンライン取得を中断しました（WUAフォールバックもスキップ）: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+                "[OnlineRestore:SlowNetworkAbort] $($item.DeviceName): $($_.Exception.Message)" | Out-File -LiteralPath $LogPath -Append -Encoding UTF8
+            } else {
+                Write-Host ("    [警告] MSカタログ経由の取得・適用でエラーが発生しました: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+                "[OnlineRestore:CatalogError] $($item.DeviceName): $($_.Exception.Message)" | Out-File -LiteralPath $LogPath -Append -Encoding UTF8
+                Write-Host '    優先5 (Windows Update 標準 COM API) へフォールバックします...' -ForegroundColor Yellow
+            }
         }
 
-        if (-not $installedOk) {
+        if (-not $installedOk -and -not $skipWuaFallback) {
             try {
                 $wuaRes = Install-DriverViaWindowsUpdateApi -SearchKeys $item.SearchKeys -DeviceName $item.DeviceName -LogPath $LogPath
                 if ($wuaRes.Installed) {
