@@ -700,14 +700,16 @@ function Test-KnownDriverStoreRuntimeFile {
     if ($InfDeclaredNames -and $leafName -and $InfDeclaredNames.ContainsKey($leafName)) {
         return $false
     }
+    # ダウンロード・展開時の重複回避サフィックス (例: u0197843(1).inf -> u0197843.inf) を正規化して判定する
+    $normalizedLeafInf = if ($LeafInf) { $LeafInf.Trim() -replace '\s*\(\d+\)(?=(?i)\.inf$)', '' } else { '' }
     # 1. AMD Crash Defender (amdfendr.inf) が DriverStore に残す、パッケージ外の実行時ログ・ダンプ
-    if (($IgnoreAmdFendrRuntimeLogs -or $LeafInf -ieq 'amdfendr.inf') -and
+    if (($IgnoreAmdFendrRuntimeLogs -or $normalizedLeafInf -ieq 'amdfendr.inf') -and
         $RelativePath -match '^(?i)AMD\\(?:[A-Za-z0-9_]+Dumps|Persistent|Real)\\[^\\]+\.(?:log|dmp)$') {
         return $true
     }
-    # 2. AMD ディスプレイドライバ (u0*.inf / c0*.inf) が DriverStore に保存する HDCP SRM 実行時データ
-    if ($LeafInf -match '^(?i)[uc]\d+\.inf$' -and
-        $RelativePath -match '^(?i)(?:B\d+\\)?HDCPSrmData\.txt$') {
+    # 2. AMD ディスプレイドライバ (u0*.inf / c0*.inf 等) が DriverStore に保存する HDCP SRM 実行時データ
+    if ($normalizedLeafInf -match '^(?i)(?:[uc]\d+(?:[_-]\d+)?|ati[a-z0-9_-]*|amd[a-z0-9_-]*)\.inf$' -and
+        $RelativePath -match '^(?i)(?:B_?\d+\\)?HDCPSrmData\.txt$') {
         return $true
     }
     return $false
@@ -743,7 +745,8 @@ function Get-PackageFiles {
 
 function Assert-ExportedPackage {
     param([string]$SourceRoot, [string]$ExportRoot, [string]$LeafInf)
-    $sourceFiles = @(Get-PackageFiles -Root $SourceRoot -IgnoreAmdFendrRuntimeLogs:($LeafInf -ieq 'amdfendr.inf') -LeafInf $LeafInf)
+    $isAmdFendr = ($LeafInf -match '^(?i)amdfendr(?:\s*\(\d+\))?\.inf$')
+    $sourceFiles = @(Get-PackageFiles -Root $SourceRoot -IgnoreAmdFendrRuntimeLogs:$isAmdFendr -LeafInf $LeafInf)
     if ($sourceFiles.Count -eq 0) { throw '元パッケージが空です。' }
     foreach ($sourceFile in $sourceFiles) {
         $exported = Get-BackupFilePath -Root $ExportRoot -RelativePath $sourceFile.Path
